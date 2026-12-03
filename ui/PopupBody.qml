@@ -23,7 +23,7 @@ ColumnLayout {
   readonly property string liveLayer: service ? service.activeLayer : "base"
   readonly property string liveLayerName: {
     var layers = config && config.layers ? config.layers : []
-    for (var i = 0; i < layers.length; i++) if (layers[i].id === liveLayer) return layers[i].name
+    for (let i = 0; i < layers.length; i++) if (layers[i].id === liveLayer) return layers[i].name
     return liveLayer
   }
 

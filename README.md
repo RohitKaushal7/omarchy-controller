@@ -137,9 +137,11 @@ Everything lives in `~/.config/dev.reuk.controller/config.json`. The panel
 and `padctl` edit it, it can be edited by hand, and changes apply on save.
 The file keeps only what you changed, with `null` for a default binding you
 removed, so new defaults from an update still arrive. If the file is there
-but will not load when the shell starts (a symlink to nowhere counts), the
+but will not load when the shell starts (a symlink to nowhere counts, as
+does anything at the path that is not a regular file, such as a pipe), the
 controller stays off, with nothing bound, and the panel says why; it switches back on, as the file
-says, once the file is fixed and saved.
+says, once the file is fixed and saved. Switches such as `enabled` take only
+`true` or `false`; any other value is a file that will not load.
 [The design](docs/specs/2026-10-06-controller-design.md) has the full format
 and the rules for layers, taps, holds and repeats.
 

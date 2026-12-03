@@ -28,6 +28,8 @@ VERSIONS = (1, 2)
 
 # How long a writer waits for another to finish with the file, at most.
 LOCK_WAIT_S = 5.0
+# A config is a few kilobytes; anything near this is not one.
+MAX_CONFIG_BYTES = 1 << 20
 
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 DEFAULT_PATH = CONFIG_HOME / "dev.reuk.controller" / "config.json"
@@ -217,7 +219,7 @@ class Action:
             raise ConfigError(f"{where}.click must be one of {', '.join(CLICKS)}")
         elif kind == "mouse" and value not in MOUSE_ACTIONS:
             raise ConfigError(f"{where}.mouse must be one of {', '.join(MOUSE_ACTIONS)}")
-        repeat = bool(raw.get("repeat", False))
+        repeat = _flag(raw.get("repeat", False), f"{where}.repeat")
         if repeat and kind != "keys":
             raise ConfigError(f"{where}: only keys actions repeat")
         label = raw.get("label", "")
@@ -327,6 +329,14 @@ def _number(section: dict, key: str, where: str, low=None, high=None) -> float:
     return value
 
 
+def _flag(value, where: str) -> bool:
+    """A true/false setting. Only JSON true and false: bool() would read the
+    string "false", or any other text, as true."""
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where} must be true or false")
+    return value
+
+
 def _merge_layers(changes) -> list:
     """The default layers with a version 2 file's changes applied.
 
@@ -384,7 +394,7 @@ class Config:
         version = raw.get("version", 1)
         if version not in VERSIONS:
             raise ConfigError(f"unsupported config version {version!r}")
-        self.enabled = bool(raw.get("enabled", True))
+        self.enabled = _flag(raw.get("enabled", True), "enabled")
         # Set on switched_off()'s config, which stands in for a file that
         # would not load: it can never be switched on.
         self.stand_in = False
@@ -407,7 +417,7 @@ class Config:
             match = [match]
         if not isinstance(match, list) or not all(isinstance(m, str) for m in match):
             raise ConfigError("device.match must be a list of strings")
-        self.device = {"match": [m.lower() for m in match], "grab": bool(device.get("grab", False))}
+        self.device = {"match": [m.lower() for m in match], "grab": _flag(device.get("grab", False), "device.grab")}
 
         self.timing = {**DEFAULT_TIMING, **(raw.get("timing") or {})}
         for key in ("holdMs", "repeatDelayMs", "repeatMs", "hintDelayMs"):
@@ -416,8 +426,8 @@ class Config:
         _number(self.timing, "comboMs", "timing", 0, 1000)
 
         self.mouse = {**DEFAULT_MOUSE, **(raw.get("mouse") or {})}
-        self.mouse["enabled"] = bool(self.mouse["enabled"])
-        self.mouse["naturalScroll"] = bool(self.mouse["naturalScroll"])
+        self.mouse["enabled"] = _flag(self.mouse["enabled"], "mouse.enabled")
+        self.mouse["naturalScroll"] = _flag(self.mouse["naturalScroll"], "mouse.naturalScroll")
         for key in ("move", "scroll"):
             stick = self.mouse[key]
             if stick in (None, ""):
@@ -773,13 +783,41 @@ def save_switch(path: Path | str, on: bool, create: bool = True) -> Path:
                 raise ConfigError(f"{path} is not there any more")
             return write(path, {"version": VERSION, "enabled": bool(on)})
         try:
-            raw = json.loads(path.read_text())
+            raw = json.loads(read_text(path))
         except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
             raise ConfigError(f"{path} is not valid JSON: {exc}") from None
         if not isinstance(raw, dict):
             raise ConfigError(f"{path}: the top level must be an object")
         raw["enabled"] = bool(on)
         return write(path, raw)
+
+
+def read_text(path: Path) -> str:
+    """The file's text, only from a regular file of a sane size.
+
+    Opened without blocking and checked on the open file, so a FIFO, a
+    device or a socket at the path (or swapped in after a check) is refused
+    instead of hanging start-up or a reload. Raises OSError, with
+    ConfigError for what is not a config file; UnicodeDecodeError as
+    read_text() would.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"{path}: cannot be read: not a regular file")
+        if info.st_size > MAX_CONFIG_BYTES:
+            raise ConfigError(f"{path}: cannot be read: larger than {MAX_CONFIG_BYTES} bytes")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(MAX_CONFIG_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_CONFIG_BYTES:
+        raise ConfigError(f"{path}: cannot be read: larger than {MAX_CONFIG_BYTES} bytes")
+    return data.decode("utf-8")
 
 
 def write(path: Path, data: dict) -> Path:
@@ -823,7 +861,7 @@ def load(path: Path | str | None = None, missing_ok: bool = True) -> Config:
             raise ConfigError(f"{target} is not there any more")
         return Config({}, target)
     try:
-        raw = json.loads(target.read_text())
+        raw = json.loads(read_text(target))
     except json.JSONDecodeError as exc:
         raise ConfigError(f"{target}: not valid JSON: {exc}") from None
     except UnicodeDecodeError as exc:

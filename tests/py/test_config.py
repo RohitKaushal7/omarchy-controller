@@ -383,6 +383,94 @@ class TestBrokenFile(unittest.TestCase):
             self.assertOff(config)
 
 
+class TestNotAConfigFile(unittest.TestCase):
+    """Only a regular file is read, and only true or false is a switch."""
+
+    def assertOff(self, config):
+        TestBrokenFile.assertOff(self, config)
+
+    def run_with_deadline(self, fn, *args):
+        result = {}
+        thread = threading.Thread(target=lambda: result.setdefault("value", fn(*args)), daemon=True)
+        thread.start()
+        thread.join(2)
+        self.assertFalse(thread.is_alive(), "blocked on the path")
+        return result["value"]
+
+    def test_a_fifo_does_not_block_start_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            os.mkfifo(path)
+            config, error = self.run_with_deadline(load_or_off, path)
+            self.assertIn("not a regular file", error)
+            self.assertOff(config)
+
+    def test_a_fifo_behind_a_link_does_not_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkfifo(Path(tmp) / "pipe")
+            path = Path(tmp) / "c.json"
+            path.symlink_to(Path(tmp) / "pipe")
+            config, error = self.run_with_deadline(load_or_off, path)
+            self.assertIn("not a regular file", error)
+            self.assertOff(config)
+
+    def test_the_switch_does_not_block_on_a_fifo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            os.mkfifo(path)
+
+            def flip():
+                try:
+                    save_switch(path, False)
+                except ConfigError as exc:
+                    return str(exc)
+                return ""
+
+            self.assertIn("not a regular file", self.run_with_deadline(flip))
+
+    def test_a_device_is_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            path.symlink_to("/dev/zero")
+            config, error = self.run_with_deadline(load_or_off, path)
+            self.assertIn("not a regular file", error)
+            self.assertOff(config)
+
+    def test_an_oversized_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            path.write_text('{"enabled": true, "x": "' + "a" * config_mod.MAX_CONFIG_BYTES + '"}')
+            config, error = load_or_off(path)
+            self.assertIn("larger than", error)
+            self.assertOff(config)
+
+    def test_enabled_must_be_true_or_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            for value in ("false", "true", "no", 0, 1, None, [], {}):
+                path.write_text(json.dumps({"version": 2, "enabled": value}))
+                config, error = load_or_off(path)
+                self.assertIn("enabled must be true or false", error, repr(value))
+                self.assertOff(config)
+            for value in (True, False):
+                path.write_text(json.dumps({"version": 2, "enabled": value}))
+                config, error = load_or_off(path)
+                self.assertEqual(error, "")
+                self.assertIs(config.enabled, value)
+
+    def test_other_switches_must_be_true_or_false(self):
+        for raw, where in (
+            ({"mouse": {"enabled": "false"}}, "mouse.enabled"),
+            ({"mouse": {"naturalScroll": "no"}}, "mouse.naturalScroll"),
+            ({"device": {"grab": "false"}}, "device.grab"),
+            ({"layers": [{"id": "base", "bindings": {"A": {"keys": "A", "repeat": "no"}}}]}, ".repeat"),
+        ):
+            with self.assertRaises(ConfigError) as caught:
+                Config({"version": 2, **raw})
+            self.assertIn(where, str(caught.exception))
+            self.assertIn("true or false", str(caught.exception))
+
+
 class TestNothingThereVersusBroken(unittest.TestCase):
     """Only nothing at the path is a first run; a broken way to it is not."""
 
