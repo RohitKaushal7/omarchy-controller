@@ -48,8 +48,12 @@ RowLayout {
       Layout.fillWidth: true
       spacing: Style.space(4)
       Text {
+        // Never wider than the row: a long line ends in an ellipsis
+        // instead of running out of the panel.
+        width: Math.min(implicitWidth, parent.width)
         height: Style.space(16)
         verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
         text: root.description
         color: Qt.darker(root.ink, 1.5)
         font.family: root.fontFamily

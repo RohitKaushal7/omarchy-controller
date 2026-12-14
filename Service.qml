@@ -36,6 +36,10 @@ Item {
   property bool paused: false
   property bool mouseOn: true
   property bool precise: false
+  // A connected pad can rumble (its driver takes rumble effects, and its
+  // node could be opened to send them).
+  property bool rumble: false
+  readonly property bool hapticsOn: !config || !config.haptics || config.haptics.enabled !== false
   property string activeLayer: "base"
   property var held: []
   property string lastError: ""
@@ -91,6 +95,7 @@ Item {
       root.running = running
       if (!running) {
         root.connected = false
+        root.rumble = false
         root.battery = -1
         root.held = []
         root.activeLayer = "base"
@@ -126,6 +131,7 @@ Item {
       else if (root.precise !== (e.precise === true) && e.mouse !== false) hint.notice(e.precise === true ? "Precision on" : "Precision off")
       root.mouseOn = e.mouse !== false
       root.precise = e.precise === true
+      root.rumble = e.rumble === true
       root.activeLayer = String(e.layer || "base")
       root.configPath = String(e.config || root.configPath)
       root.configError = String(e.configError || "")
@@ -247,6 +253,18 @@ Item {
     send("mouse", { on: on })
   }
   function toggleMouse() { send("mouse", { on: "toggle" }) }
+  function setHaptics(on) { edit(["set", "haptics.enabled", on ? "true" : "false"]) }
+
+  // Why a rumble asked for cannot play, or "ok". The daemon checks the
+  // pattern itself and reports a bad one as an error.
+  function rumbleRequest(pattern) {
+    if (!root.running) return "the controller service is not running"
+    if (!root.connected) return "no controller connected"
+    if (!root.rumble) return root.device + " cannot rumble"
+    if (!root.hapticsOn) return "vibration is off (haptics.enabled)"
+    send("rumble", { pattern: String(pattern || "tap") })
+    return "ok"
+  }
 
   function startCapture() {
     capturing = true
@@ -275,7 +293,8 @@ Item {
       return JSON.stringify({ running: root.running, connected: root.connected, device: root.device,
                               battery: root.battery >= 0 ? root.battery : null,
                               enabled: root.switchedOn, paused: root.paused, mouse: root.mouseOn,
-                              precise: root.precise, layer: root.activeLayer, held: root.held,
+                              precise: root.precise, rumble: root.rumble, haptics: root.hapticsOn,
+                              layer: root.activeLayer, held: root.held,
                               config: root.configPath, configError: root.configError, error: root.lastError })
     }
     function reload(): string { root.refresh(); root.send("reload"); return "ok" }
@@ -284,6 +303,9 @@ Item {
     function toggle(): string { root.setEnabled(!root.switchedOn); return root.switchedOn ? "off" : "on" }
     function mouse(): string { root.toggleMouse(); return root.mouseOn ? "off" : "on" }
     function hint(): string { root.hint.request(); return "ok" }
+    // tick, tap, double, triple, long, buzz, alert, or ms on and off in turn
+    // ("200,100,200"). Plays even while the controller is switched off.
+    function rumble(pattern: string): string { return root.rumbleRequest(pattern) }
   }
 
   Component.onCompleted: {

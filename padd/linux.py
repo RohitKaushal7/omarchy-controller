@@ -85,8 +85,9 @@ def event_nodes() -> list[str]:
     return nodes
 
 
-def open_node(path: str) -> int:
-    return os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+def open_node(path: str, write: bool = False) -> int:
+    """Read-only, or read-write for a pad's rumble (only EV_FF is written)."""
+    return os.open(path, (os.O_RDWR if write else os.O_RDONLY) | os.O_NONBLOCK | os.O_CLOEXEC)
 
 
 def _string(fd: int, number: int, size: int = 256) -> str:

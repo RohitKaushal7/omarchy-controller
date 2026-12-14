@@ -195,13 +195,15 @@ class Mouse:
             return None
         return now if self._last is None else self._last + self.interval
 
-    def tick(self, now: float, pads) -> None:
+    def tick(self, now: float, pads) -> int:
+        """Move and scroll for the time since the last tick; returns the
+        whole wheel notches scrolled, for the scroll detents."""
         # The first step of a gesture is one interval long, not the time
         # since the stick last moved; later steps are capped the same way
         # so a stalled loop cannot fling the pointer.
         dt = self.interval if self._last is None else min(now - self._last, 4 * self.interval)
         if dt < self.interval / 2:
-            return
+            return 0
         self._last = now
         s = self.settings
         scale = s["precision"] if self.precise else 1.0
@@ -222,6 +224,7 @@ class Mouse:
         dx, dy, dwheel, dhwheel = steps
 
         events = []
+        detents = 0
         if dx:
             events.append((linux.EV_REL, REL_X, dx))
         if dy:
@@ -240,7 +243,9 @@ class Mouse:
             if notches:
                 self._notches[axis] -= notches * NOTCH
                 events.append((linux.EV_REL, legacy, notches))
+                detents += abs(notches)
         self._send(events)
+        return detents
 
     def close(self) -> None:
         try:

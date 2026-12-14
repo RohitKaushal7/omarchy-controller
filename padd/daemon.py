@@ -14,6 +14,8 @@ import sys
 import time
 
 from .config import Config, ConfigError, load, save_switch
+from .haptics import DETENT, FEEDBACK, FEEDBACK_RANK, HOLD, REQUESTED, Haptics, PatternError
+from .haptics import parse as parse_pattern
 from .output import Keyboard, Mouse, backend, run
 from .pad import Gone, Pad, Scanner
 from .resolver import Effect, Resolver
@@ -39,6 +41,7 @@ class Daemon:
         self.output = "" if dry_run else backend()
         self.keyboard = Keyboard(dry_run, output=self.output or "uinput")
         self.mouse = Mouse(config.mouse, dry_run, output=self.output or "uinput")
+        self.haptics = Haptics(config.haptics["strength"])
         self.paused = False
         self.running = False
         self._layer = self.resolver.layer
@@ -78,6 +81,7 @@ class Daemon:
             paused=self.paused,
             mouse=self.mouse.on,
             precise=self.mouse.precise,
+            rumble=bool(self._motors()),
             layer=self.resolver.layer,
             config=str(self.config.path),
             configError=self.config_error,
@@ -161,6 +165,30 @@ class Daemon:
         if exc.errno != errno.EAGAIN:
             self.emit("error", message=f"{what}: {exc}")
 
+    # -- rumble -------------------------------------------------------------
+
+    def _motors(self) -> list:
+        motors = (getattr(pad, "motor", None) for pad in self.pads.values())
+        return [m for m in motors if m is not None and not m.broken]
+
+    def _feel(self, name: str, kind: str, rank: int = FEEDBACK_RANK) -> None:
+        """Play one of the daemon's own patterns, when haptics and `kind` are on."""
+        settings = self.config.haptics
+        if self.dry_run or not settings["enabled"] or not settings[kind]:
+            return
+        self.haptics.play(FEEDBACK[name], rank, time.monotonic(), self._motors())
+
+    def rumble(self, spec) -> None:
+        """A pattern asked for from outside: `omarchy-shell dev.reuk.controller rumble alert`."""
+        try:
+            pulses = parse_pattern(spec if isinstance(spec, str) else "")
+        except PatternError as exc:
+            self.emit("error", message=str(exc))
+            return
+        if self.dry_run or not self.config.haptics["enabled"]:
+            return
+        self.haptics.play(pulses, REQUESTED, time.monotonic(), self._motors())
+
     # -- actions ------------------------------------------------------------
 
     def _note_layer(self) -> None:
@@ -188,11 +216,16 @@ class Daemon:
                     run(action.value, self.dry_run)
                 elif action.value == "precision":
                     self.mouse.precise = not self.mouse.precise
+                    self._feel("precisionOn" if self.mouse.precise else "precisionOff", "modes")
                     self.state()
                 elif action.value == "toggle":
                     self.set_mouse(not self.mouse.on)
             except OSError as exc:
                 ok, detail = False, str(exc)
+            if not ok:
+                self._feel("failure", "failure")
+            elif effect.reason == "hold":
+                self._feel("hold", "hold", HOLD)
             self.emit(
                 "fire",
                 button=effect.button,
@@ -213,7 +246,10 @@ class Daemon:
             self.state()
             return
         self._settle()
+        switched = self.config.enabled != on
         self.config.enabled = on
+        if switched:
+            self._feel("on" if on else "off", "modes")
         # Only the switch is written, into the file as it is on disk: the
         # config in memory may be older than a hand edit.
         try:
@@ -227,6 +263,8 @@ class Daemon:
         self.state()
 
     def set_mouse(self, on: bool) -> None:
+        if on != self.mouse.on:
+            self._feel("mouseOn" if on else "mouseOff", "modes")
         self.mouse.on = on
         if not on:
             self._release_mouse()
@@ -307,9 +345,18 @@ class Daemon:
         regrab = config.device != self.config.device
         default_changed = config.mouse["enabled"] != self.config.mouse["enabled"]
         self._settle()
+        switched = config.enabled != self.config.enabled
+        felt = config.haptics["enabled"] and not self.config.haptics["enabled"]
         self.config = config
         self.resolver.configure(config)
         self.mouse.configure(config.mouse)
+        self.haptics.strength = config.haptics["strength"]
+        # Switched from the panel or `padctl set enabled`, which go through
+        # the file; the toggle combo already felt its own switch.
+        if switched:
+            self._feel("on" if config.enabled else "off", "modes")
+        if felt and not self.dry_run:
+            self.haptics.play(FEEDBACK["sample"], FEEDBACK_RANK, time.monotonic(), self._motors())
         # A runtime toggle (GUIDE held, for a game) survives reloads that
         # leave the saved default alone, such as editing a binding.
         if default_changed:
@@ -340,6 +387,8 @@ class Daemon:
         elif cmd == "mouse":
             value = message.get("on")
             self.set_mouse(not self.mouse.on if value == "toggle" else bool(value))
+        elif cmd == "rumble":
+            self.rumble(message.get("pattern"))
         elif cmd == "state":
             self.state()
         elif cmd == "quit":
@@ -417,7 +466,7 @@ class Daemon:
                 self._reload_config()
             now = time.monotonic()
             deadlines = [self._last_scan + RESCAN_S, self.resolver.next_deadline(),
-                         self._last_battery + BATTERY_S]
+                         self._last_battery + BATTERY_S, self.haptics.next_deadline()]
             if self.live:
                 deadlines.append(self.mouse.next_deadline(now, list(self.pads.values())))
             timeout = max(0.0, min(d for d in deadlines if d is not None) - now)
@@ -443,13 +492,15 @@ class Daemon:
                     self._pump(by_fd[fd])
 
             now = time.monotonic()
+            self.haptics.tick(now, self._motors())
             if self.live:
                 self._apply(self.resolver.tick(now))
                 pads = list(self.pads.values())
                 due = self.mouse.next_deadline(now, pads)
                 if due is not None and now >= due:
                     try:
-                        self.mouse.tick(now, pads)
+                        if self.mouse.tick(now, pads):
+                            self._feel("detent", "scroll", DETENT)
                     except OSError as exc:
                         self._output_failed("virtual mouse", exc)
             if now - self._last_scan >= RESCAN_S:
@@ -462,6 +513,7 @@ class Daemon:
 
     def shutdown(self) -> None:
         self._settle()
+        self.haptics.stop(self._motors())
         for path in list(self.pads):
             self.pads.pop(path).close()
         self.mouse.close()

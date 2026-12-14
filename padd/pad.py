@@ -11,7 +11,7 @@ import errno
 import os
 from dataclasses import dataclass, field
 
-from . import linux
+from . import haptics, linux
 from .codes import code
 
 BUTTONS = (
@@ -193,6 +193,7 @@ class Info:
     ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     keymap: dict[int, str] = field(default_factory=lambda: KEY_BUTTONS)
     bus: int = 0
+    rumble: bool = False  # the driver takes FF_RUMBLE effects
 
     @property
     def is_pad(self) -> bool:
@@ -213,6 +214,7 @@ class Info:
             "id": f"{self.vendor:04x}:{self.product:04x}",
             "buttons": self.buttons,
             "layoutFix": self.keymap is ORDERED_XBOX,
+            "rumble": self.rumble,
         }
 
 
@@ -243,7 +245,7 @@ def inspect(path: str) -> Info | None:
                     ranges[axis] = found
         return Info(
             path, linux.device_name(fd), linux.device_phys(fd), vendor, product,
-            buttons, ranges, keymap, bus,
+            buttons, ranges, keymap, bus, haptics.can_rumble(fd),
         )
     except OSError:
         return None
@@ -293,7 +295,18 @@ class Pad:
         self.name = info.name
         self.threshold = trigger_threshold
         self.keymap = info.keymap
-        self.fd = linux.open_node(info.path)
+        # Read-write only to rumble: an effect plays on the descriptor that
+        # uploaded it. A node the user may only read still works, silently.
+        self.motor: haptics.Motor | None = None
+        self.fd = -1
+        if info.rumble:
+            try:
+                self.fd = linux.open_node(info.path, write=True)
+                self.motor = haptics.Motor(self.fd)
+            except OSError:
+                self.fd = -1
+        if self.fd < 0:
+            self.fd = linux.open_node(info.path)
         self.grabbed = linux.grab(self.fd, True) if grab else False
         self.battery = Battery(info.path)
         self.sticks = {"LS": [0.0, 0.0], "RS": [0.0, 0.0]}
@@ -308,6 +321,9 @@ class Pad:
     def close(self) -> None:
         if self.fd < 0:
             return
+        if self.motor is not None:
+            self.motor.release()
+            self.motor = None
         if self.grabbed:
             linux.grab(self.fd, False)
         os.close(self.fd)

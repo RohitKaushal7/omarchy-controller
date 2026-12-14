@@ -150,6 +150,19 @@ ColumnLayout {
     onToggled: if (root.service) root.service.setMouseDefault(!root.service.mouseOn)
   }
 
+  SettingRow {
+    Layout.fillWidth: true
+    icon: String.fromCodePoint(0xF0566) // md-vibrate
+    title: "Vibration"
+    description: root.service && root.service.connected && !root.service.rumble
+      ? "This controller cannot rumble"
+      : "Rumble on holds, switches and failures"
+    checked: root.service ? root.service.hapticsOn : false
+    ink: root.ink
+    fontFamily: root.fontFamily
+    onToggled: if (root.service) root.service.setHaptics(!root.service.hapticsOn)
+  }
+
   PanelSeparator {
     Layout.fillWidth: true
     foreground: root.ink

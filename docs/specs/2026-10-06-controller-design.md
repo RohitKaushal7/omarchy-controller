@@ -69,6 +69,8 @@ with every default (`padctl list --json` prints this):
              "speed": 1800, "curve": 2.2, "deadzone": 0.15,
              "scrollSpeed": 22, "scrollCurve": 2.0, "naturalScroll": false,
              "precision": 0.3, "rateHz": 125 },
+  "haptics": { "enabled": true, "strength": 0.7, "hold": true, "modes": true,
+               "failure": true, "scroll": false },
   "layers": [
     { "id": "base", "name": "Browse", "bindings": { "A": { "click": "left", "label": "Click" } } },
     { "id": "text", "name": "Text", "key": "LT", "bindings": { "B": { "keys": "BACKSPACE", "repeat": true, "label": "Backspace" } } }
@@ -93,7 +95,8 @@ changed that button:
 }
 ```
 
-- `timing`, `mouse`, `device` and `toggleCombo` fill in from the defaults.
+- `timing`, `mouse`, `device`, `haptics` and `toggleCombo` fill in from
+  the defaults.
 - A `layers` entry whose `id` names a default layer changes it: its
   `name`, its `key`, and each binding given; `null` removes that button's
   default. `"removed": true` drops the layer. Any other id is a new layer,
@@ -164,8 +167,8 @@ time (for games); `mouse.enabled` is the persisted default.
 ## 7. Daemon protocol
 
 Out (one JSON object per line, all with `"event"`): `started`, `state`
-(connected, device, enabled, paused, mouse, precise, layer, configError,
-battery, batteryStatus), `pad` (a
+(connected, device, enabled, paused, mouse, precise, rumble, layer,
+configError, battery, batteryStatus), `pad` (a
 button went down or up, with the resolved layer), `layer` (active layer
 changed), `fire` (an action ran: button, layer, slot, label, ok),
 `batteryLow` (name, level: once per discharge), `connected` (a pad was
@@ -174,7 +177,24 @@ at start-up or found again after a reload let go of it), `disconnected`,
 `reloaded`, `error`, `stopped`.
 
 In (one JSON object per line, `"cmd"`): `reload`, `pause`, `resume`,
-`mouse` (`on`, `off`, `toggle`), `state`, `quit`.
+`mouse` (`on`, `off`, `toggle`), `rumble` (`pattern`), `state`, `quit`.
+
+Rumble (`padd/haptics.py`): a pad whose node advertises `FF_RUMBLE` is
+opened read-write, and one effect slot is uploaded on it (`EVIOCSFF`) and
+rewritten for each pulse, then played by writing `EV_FF`; nothing else is
+ever written to the node. The kernel ends each pulse after its length, and
+the daemon's loop starts the next one when due, so it never sleeps on a
+pattern. `state.rumble` says whether a connected pad can rumble. The
+daemon plays its own feedback when `haptics.enabled` and the kind's switch
+are on: a hold reached (`hold`), the controller, stick mouse or precision
+switching (`modes`: one pulse on, two off, also when switched through the
+file), an action that failed (`failure`), and a wheel notch (`scroll`).
+`rumble` plays a named pattern (`tick tap double triple long buzz alert`)
+or milliseconds on and off in turn, at most 20 steps, 5 s a pulse, 10 s in
+all; a bad one is an `error`. It plays while switched off, but not with
+`haptics.enabled` false. A newer request or feedback cuts off what is
+playing unless that ranks higher (requests, then feedback, then hold
+ticks); a scroll tick plays only into silence.
 
 The battery is the pad's `power_supply` in sysfs: the one whose device
 the pad's input device sits under, as xpadneo, hid-playstation,

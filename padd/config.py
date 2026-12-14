@@ -71,6 +71,20 @@ DEFAULT_MOUSE = {
 }
 
 
+# Rumble on the pad, for pads that have it: a tick when a hold is reached,
+# pulses when the controller, the stick mouse or precision switches, a buzz
+# when an action fails, and (off by default) a faint tick per scroll notch.
+DEFAULT_HAPTICS = {
+    "enabled": True,
+    "strength": 0.7,
+    "hold": True,
+    "modes": True,
+    "failure": True,
+    "scroll": False,
+}
+HAPTIC_SWITCHES = ("enabled", "hold", "modes", "failure", "scroll")
+
+
 def _k(keys, label, repeat=False):
     action = {"keys": keys, "label": label}
     if repeat:
@@ -443,6 +457,16 @@ class Config:
         _number(self.mouse, "deadzone", "mouse", 0, 0.9)
         _number(self.mouse, "precision", "mouse", 0.01, 1)
 
+        haptics = raw.get("haptics")
+        if haptics is None:
+            haptics = {}
+        if not isinstance(haptics, dict):
+            raise ConfigError("haptics must be an object")
+        self.haptics = {**DEFAULT_HAPTICS, **haptics}
+        for key in HAPTIC_SWITCHES:
+            self.haptics[key] = _flag(self.haptics[key], f"haptics.{key}")
+        _number(self.haptics, "strength", "haptics", 0.05, 1)
+
         if version == 1:
             layers = raw.get("layers")
             if layers is None:
@@ -551,6 +575,7 @@ class Config:
             "device": self.device,
             "timing": self.timing,
             "mouse": self.mouse,
+            "haptics": self.haptics,
             "layers": [layer.to_json() for layer in self.layers],
         }
 
@@ -563,6 +588,7 @@ class Config:
             ("device", self.device, DEFAULT_DEVICE),
             ("timing", self.timing, DEFAULT_TIMING),
             ("mouse", self.mouse, DEFAULT_MOUSE),
+            ("haptics", self.haptics, DEFAULT_HAPTICS),
         ):
             changed = {k: v for k, v in current.items() if default.get(k) != v}
             if changed:
@@ -628,6 +654,7 @@ def switched_off(path: Path | str | None = None) -> Config:
             "enabled": False,
             "toggleCombo": [],
             "mouse": {"enabled": False},
+            "haptics": {"enabled": False},
             "layers": [{"id": "base", "name": "Browse", "bindings": {}}],
         },
         path,

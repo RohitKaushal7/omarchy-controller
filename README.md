@@ -171,6 +171,28 @@ padctl monitor                    # print buttons as you press them
 | `timing.comboMs` | 150 | how long a combo button (Back) waits for the rest of the combo before its tap fires; it fires sooner if let go |
 | `device.match` | any pad | name substrings, to pick one pad of several |
 | `device.grab` | false | hide the pad from other apps while this runs |
+| `haptics.enabled` | true | rumble at all (the panel's Vibration switch) |
+| `haptics.strength` | 0.7 | 0.05 to 1 |
+| `haptics.hold` | true | a tick when a hold is reached, before you let go |
+| `haptics.modes` | true | one pulse when the controller, the stick mouse or precision turns on, two when it turns off |
+| `haptics.failure` | true | a buzz when an action fails, such as a click while the stick mouse is off |
+| `haptics.scroll` | false | a faint tick per wheel notch while the stick scrolls |
+
+## Vibration
+
+On a pad whose driver supports rumble (Xbox, PlayStation and most
+others), the plugin gives the feedback above. Anything else can ask for a
+pattern:
+
+```bash
+omarchy-shell dev.reuk.controller rumble alert       # tick tap double triple long buzz alert
+omarchy-shell dev.reuk.controller rumble 300,150,300 # ms on and off in turn
+```
+
+It answers `ok`, or why it cannot (no pad, a pad without rumble,
+vibration switched off). A request plays even while the controller is
+switched off for a game, so a script, a reminder or an agent can reach you
+on the couch.
 
 ## IPC
 
@@ -179,12 +201,15 @@ omarchy-shell dev.reuk.controller status   # JSON
 omarchy-shell dev.reuk.controller toggle   # the master switch
 omarchy-shell dev.reuk.controller mouse    # the stick mouse
 omarchy-shell dev.reuk.controller hint     # the current layer's card
+omarchy-shell dev.reuk.controller rumble alert   # see Vibration
 omarchy-shell dev.reuk.controller reload
 ```
 
 ## What it touches
 
-It reads the controller's `/dev/input` node, and creates a virtual keyboard
+It reads the controller's `/dev/input` node (opened read-write on a pad
+that can rumble, to send it rumble effects; nothing else is written to
+it), and creates a virtual keyboard
 and a virtual pointer through the compositor, which go away when the shell
 stops. It writes only its own config file, and the empty
 `.config.json.lock` beside it that keeps two saves from crossing, and
