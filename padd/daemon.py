@@ -5,6 +5,7 @@ Protocol in the spec, section 7.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import select
@@ -145,8 +146,20 @@ class Daemon:
     def _settle(self) -> None:
         """Let go of everything: no click, repeat or layer may outlive its button."""
         self._apply(self.resolver.reset())
-        self.mouse.release_all()
+        self._release_mouse()
         self._note_layer()
+
+    def _release_mouse(self) -> None:
+        try:
+            self.mouse.release_all()
+        except OSError as exc:
+            self._output_failed("virtual mouse", exc)
+
+    def _output_failed(self, what: str, exc: OSError) -> None:
+        # While a stalled compositor is given time to recover, every send
+        # fails at once with EAGAIN; the stall itself was reported already.
+        if exc.errno != errno.EAGAIN:
+            self.emit("error", message=f"{what}: {exc}")
 
     # -- actions ------------------------------------------------------------
 
@@ -216,7 +229,7 @@ class Daemon:
     def set_mouse(self, on: bool) -> None:
         self.mouse.on = on
         if not on:
-            self.mouse.release_all()
+            self._release_mouse()
             self.mouse.precise = False
         self.state()
 
@@ -438,7 +451,7 @@ class Daemon:
                     try:
                         self.mouse.tick(now, pads)
                     except OSError as exc:
-                        self.emit("error", message=f"virtual mouse: {exc}")
+                        self._output_failed("virtual mouse", exc)
             if now - self._last_scan >= RESCAN_S:
                 self._recheck_config()
                 self.rescan()

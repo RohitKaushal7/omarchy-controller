@@ -31,6 +31,16 @@ POINTER_MANAGER = "zwlr_virtual_pointer_manager_v1"
 # How long the compositor has to answer a roundtrip, the handshake included.
 ROUNDTRIP_S = 2.0
 
+# How long one request may wait for room in the socket once connected. The
+# kernel buffers far more than a burst of input, so a send only waits when
+# the compositor has stopped reading; past this the connection is dropped.
+SEND_S = 0.5
+
+# After the compositor stalled, input is dropped instead of reconnecting for
+# this long, doubling up to RETRY_MAX_S while it stays stalled.
+RETRY_S = 2.0
+RETRY_MAX_S = 30.0
+
 # An ordinary US layout by name; the compositor's xkbcommon resolves the
 # includes from the system's XKB data. The keycodes are evdev codes + 8, so a
 # KEY_* code goes out as it is, and media keys come from inet(evdev).
@@ -88,6 +98,7 @@ class Connection:
             raise WaylandError(exc.errno, f"no Wayland compositor at {path}") from exc
         self._next_id = 2  # 1 is wl_display
         self._buffer = b""
+        self._timeout = ROUNDTRIP_S  # what the socket returns to after a read
         self.globals: dict[str, tuple[int, int]] = {}  # interface -> (name, version)
         try:
             self.registry = self._new_id()
@@ -96,9 +107,11 @@ class Connection:
         except BaseException:
             self.sock.close()
             raise
-        # From here on, sends block as they always have; each read in a
+        # From here on, each send waits SEND_S at most, so a compositor that
+        # stops reading cannot hold the daemon's loop; each read in a
         # roundtrip sets its own bound.
-        self.sock.setblocking(True)
+        self._timeout = SEND_S
+        self.sock.settimeout(SEND_S)
 
     # -- wire ---------------------------------------------------------------
 
@@ -114,8 +127,10 @@ class Connection:
                 self.sock.sendall(message)
             else:
                 self.sock.sendmsg([message], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
-        except TimeoutError:
-            raise WaylandError(errno.ETIMEDOUT, "the compositor is not reading") from None
+        except (TimeoutError, BlockingIOError):
+            # Part of the message may have gone: the stream is broken, and
+            # the sink drops the connection.
+            raise WaylandError(errno.ETIMEDOUT, "the compositor stopped reading input") from None
         except OSError as exc:
             raise WaylandError(exc.errno, f"compositor connection lost: {exc}") from exc
 
@@ -131,7 +146,7 @@ class Connection:
         except OSError as exc:
             raise WaylandError(exc.errno, f"compositor connection lost: {exc}") from exc
         finally:
-            self.sock.setblocking(True)
+            self.sock.settimeout(self._timeout)
         if not data:
             raise WaylandError(errno.ECONNRESET, "the compositor closed the connection")
         self._buffer += data
@@ -207,18 +222,37 @@ def _now_ms() -> int:
 
 
 class _Sink:
-    """Shared plumbing: one lazily made connection, rebuilt if it drops."""
+    """Shared plumbing: one lazily made connection, rebuilt if it drops.
+
+    A compositor that stops reading or answering costs the caller one bounded
+    wait (SEND_S for a send, ROUNDTRIP_S for a handshake). The connection is
+    then dropped, which makes the compositor let go of any key or button it
+    was holding for us, and for the next RETRY_S (doubling while it stays
+    stalled) input fails at once instead of reconnecting.
+    """
 
     def __init__(self, name: str):
         self.name = name
         self.conn: Connection | None = None
+        self._retry_at = 0.0
+        self._backoff = 0.0
 
     @property
     def is_open(self) -> bool:
         return self.conn is not None
 
+    @property
+    def stalled(self) -> bool:
+        return self.conn is None and time.monotonic() < self._retry_at
+
     def open(self) -> None:
-        if self.conn is None:
+        if self.conn is not None:
+            return
+        wait = self._retry_at - time.monotonic()
+        if wait > 0:
+            raise WaylandError(errno.EAGAIN, f"the compositor stopped reading input; "
+                               f"trying again in {max(1, round(wait))} s")
+        try:
             conn = Connection()
             try:
                 self._create(conn)
@@ -226,7 +260,15 @@ class _Sink:
             except BaseException:
                 conn.close()
                 raise
-            self.conn = conn
+        except WaylandError as exc:
+            self._failed(exc)
+            raise
+        self.conn = conn
+
+    def _failed(self, exc: WaylandError) -> None:
+        if exc.errno == errno.ETIMEDOUT:
+            self._backoff = min(RETRY_MAX_S, self._backoff * 2 if self._backoff else RETRY_S)
+            self._retry_at = time.monotonic() + self._backoff
 
     def _create(self, conn: Connection) -> None:
         raise NotImplementedError
@@ -238,10 +280,13 @@ class _Sink:
         try:
             self._send(events)
             self.conn.drain()
-        except WaylandError:
-            # The compositor restarted or dropped us: start over next time.
+        except WaylandError as exc:
+            # The compositor restarted, dropped us or stopped reading: start
+            # over next time, or after a pause if it stalled.
             self.close()
+            self._failed(exc)
             raise
+        self._backoff = 0.0
 
     def _send(self, events) -> None:
         raise NotImplementedError

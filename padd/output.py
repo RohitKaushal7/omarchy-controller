@@ -166,8 +166,11 @@ class Mouse:
 
     def release_all(self) -> None:
         if self._down:
-            self._send([(linux.EV_KEY, b, 0) for b in self._down])
+            up = [(linux.EV_KEY, b, 0) for b in self._down]
+            # Forgotten even if the send fails: a Wayland sink that fails
+            # has dropped its connection, and the compositor let go of them.
             self._down.clear()
+            self._send(up)
 
     # -- motion -------------------------------------------------------------
 
@@ -240,8 +243,12 @@ class Mouse:
         self._send(events)
 
     def close(self) -> None:
-        self.release_all()
-        self.device.close()
+        try:
+            self.release_all()
+        except OSError:
+            pass
+        finally:
+            self.device.close()
 
 
 def can_write_uinput() -> bool:

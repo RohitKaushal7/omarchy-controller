@@ -6,6 +6,7 @@ daemon already running on this machine never picks it up.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -16,10 +17,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import NAME, ROOT, SyntheticPad
 from padd import daemon as padd_daemon
+from padd import wayland
 from padd.config import load_or_off
+from padd.output import BUTTON_CODES
 from padd.pad import TEST_MARK
 
 TIMING = {"holdMs": 300, "repeatDelayMs": 200, "repeatMs": 80, "hintDelayMs": 100}
@@ -433,6 +437,76 @@ class TestFileGone(unittest.TestCase):
 
 
 @needs_uinput
+class FailingSink:
+    """A Wayland sink whose compositor has stopped reading."""
+
+    def __init__(self, error: OSError):
+        self.error = error
+        self.sends = 0
+
+    def open(self) -> None:
+        pass
+
+    def send(self, events) -> None:
+        self.sends += 1
+        raise self.error
+
+    def close(self) -> None:
+        pass
+
+
+class TestStalledOutput(unittest.TestCase):
+    """In process: switching off, pausing and mouse off still work while
+    every send to the compositor fails."""
+
+    def make(self, error: OSError):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "config.json"
+        path.write_text(json.dumps({"device": {"match": [TEST_MARK]}}))
+        config, problem = load_or_off(path)
+        self.out = io.StringIO()
+        with mock.patch.object(padd_daemon, "backend", return_value="wayland"):
+            daemon = padd_daemon.Daemon(config, out=self.out, config_error=problem)
+        daemon.mouse.device = FailingSink(error)
+        daemon.keyboard.device = FailingSink(error)
+        daemon.mouse._down.add(BUTTON_CODES["left"])  # held when it stalled
+        self.path = path
+        return daemon
+
+    def events(self, kind: str) -> list[dict]:
+        lines = [json.loads(line) for line in self.out.getvalue().splitlines()]
+        return [e for e in lines if e["event"] == kind]
+
+    def test_switching_off_while_the_compositor_stalls(self):
+        daemon = self.make(wayland.WaylandError(errno.ETIMEDOUT, "the compositor stopped reading input"))
+        daemon.set_enabled(False)
+        self.assertFalse(daemon.config.enabled)
+        self.assertEqual(json.loads(self.path.read_text())["enabled"], False, "the switch is saved")
+        self.assertFalse(daemon.mouse._down, "the held button is let go")
+        self.assertEqual(self.events("state")[-1]["enabled"], False)
+        self.assertEqual(len(self.events("error")), 1, "the stall is reported once")
+
+    def test_a_pause_from_the_shell_while_stalled(self):
+        daemon = self.make(wayland.WaylandError(errno.ETIMEDOUT, "the compositor stopped reading input"))
+        daemon.command(json.dumps({"cmd": "pause"}))
+        self.assertTrue(daemon.paused)
+        self.assertTrue(self.events("state")[-1]["paused"])
+
+    def test_sends_refused_while_waiting_to_reconnect_say_nothing(self):
+        daemon = self.make(wayland.WaylandError(errno.EAGAIN, "trying again in 2 s"))
+        daemon.command(json.dumps({"cmd": "mouse", "on": False}))
+        daemon.set_enabled(False)
+        self.assertFalse(daemon.mouse.on)
+        self.assertFalse(daemon.config.enabled)
+        self.assertEqual(self.events("error"), [], "the stall was reported when it happened")
+
+    def test_shutting_down_while_stalled(self):
+        daemon = self.make(wayland.WaylandError(errno.ETIMEDOUT, "the compositor stopped reading input"))
+        daemon.shutdown()
+        self.assertTrue(self.events("stopped"))
+
+
 class TestIsolation(unittest.TestCase):
     def test_a_pad_there_at_start_or_regrabbed_is_not_news(self):
         pad = SyntheticPad()

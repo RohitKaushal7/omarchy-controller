@@ -191,6 +191,12 @@ stops. It writes only its own config file, and the empty
 changes no Hyprland or Omarchy setting. Games still see the controller unless `device.grab` is on; switch
 the plugin off with Guide + Back while you play.
 
+If the compositor stops reading input, the plugin waits half a second at
+most, then drops its virtual devices, which lets go of any key or button
+they held. Input is dropped until it reconnects, 2 s later and then at
+growing gaps of up to 30 s while the compositor stays stuck. Switching off
+and pausing keep working in the meantime.
+
 ## Development
 
 ```bash

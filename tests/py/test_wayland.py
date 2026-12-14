@@ -37,6 +37,10 @@ class FakeCompositor:
         self.requests: list[tuple[int, int, bytes]] = []
         self.fds: list[int] = []  # every descriptor received, in order
         self.registry = 0
+        self.accepted = 0
+        # Set: every client's requests from now on are left unread, as by a
+        # compositor that has stalled. Cleared: it reads again.
+        self.stall = threading.Event()
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -44,16 +48,23 @@ class FakeCompositor:
         conn.sendall(struct.pack("<II", obj, ((8 + len(payload)) << 16) | opcode) + payload)
 
     def _serve(self):
-        try:
-            conn, _ = self.server.accept()
-        except OSError:
-            return
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            self.accepted += 1
+            threading.Thread(target=self._client, args=(conn,), daemon=True).start()
+
+    def _client(self, conn):
         with conn:
             self._read(conn)
 
     def _read(self, conn):
         buffer = b""
         while True:
+            while self.stall.is_set():
+                time.sleep(0.01)
             fdbuf = array.array("i")
             try:
                 data, ancdata, _flags, _ = conn.recvmsg(65536, socket.CMSG_SPACE(4 * 4))
@@ -149,16 +160,96 @@ class WaylandTest(unittest.TestCase):
         self.assertEqual((axis, value), (1, int(7.5 * 256)))  # right is positive
         mouse.close()
 
-    def test_the_socket_is_left_blocking(self):
+    def test_every_send_after_the_handshake_is_bounded(self):
         conn = wayland.Connection()
         try:
-            self.assertIsNone(conn.sock.gettimeout(), "the handshake's bound outlived it")
+            self.assertEqual(conn.sock.gettimeout(), wayland.SEND_S)
             conn.roundtrip()
-            self.assertIsNone(conn.sock.gettimeout())
+            self.assertEqual(conn.sock.gettimeout(), wayland.SEND_S, "a read left its own bound behind")
             conn.drain()
-            self.assertIsNone(conn.sock.gettimeout())
+            self.assertEqual(conn.sock.gettimeout(), wayland.SEND_S)
         finally:
             conn.close()
+
+    def _flood(self, sink, events, limit=5.0):
+        """Send until the sink fails, in a thread; (error, seconds to fail)."""
+        outcome = {}
+
+        def run():
+            start = time.monotonic()
+            try:
+                while time.monotonic() - start < limit:
+                    sink.send(events)
+                outcome["error"] = None
+            except wayland.WaylandError as exc:
+                outcome["error"] = exc
+            outcome["took"] = time.monotonic() - start
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(limit + 2)
+        self.assertFalse(thread.is_alive(), "a send is still waiting on the compositor")
+        return outcome["error"], outcome["took"]
+
+    def test_a_compositor_that_stops_reading_fails_the_send_in_time(self):
+        kb = wayland.VirtualKeyboard()
+        space = code("KEY_SPACE")
+        kb.send([(linux.EV_KEY, space, 1)])
+        kb.send([(linux.EV_KEY, space, 0)])
+        self.fake.stall.set()
+        with mock.patch.object(wayland, "SEND_S", 0.2):
+            error, _took = self._flood(kb, [(linux.EV_KEY, space, 1), (linux.EV_KEY, space, 0)])
+        self.assertIsInstance(error, wayland.WaylandError, "the sends never failed")
+        self.assertEqual(error.errno, errno.ETIMEDOUT)
+        self.assertFalse(kb.is_open, "the broken stream is dropped, so the compositor lets go of the keys")
+        self.assertTrue(kb.stalled)
+
+    def test_while_stalled_input_fails_at_once_without_reconnecting(self):
+        mouse = wayland.VirtualPointer()
+        motion = [(linux.EV_REL, code("REL_X"), 1)]
+        mouse.send(motion)
+        self.fake.stall.set()
+        with mock.patch.object(wayland, "SEND_S", 0.2):
+            self._flood(mouse, motion)
+        accepted = self.fake.accepted
+        start = time.monotonic()
+        for _ in range(200):
+            with self.assertRaises(wayland.WaylandError) as caught:
+                mouse.send(motion)
+            self.assertEqual(caught.exception.errno, errno.EAGAIN)
+        self.assertLess(time.monotonic() - start, 0.2, "each send while stalled must return at once")
+        self.assertEqual(self.fake.accepted, accepted, "no reconnect before the pause is over")
+
+    def test_it_reconnects_after_the_pause_once_the_compositor_reads_again(self):
+        mouse = wayland.VirtualPointer()
+        motion = [(linux.EV_REL, code("REL_X"), 1)]
+        mouse.send(motion)
+        self.fake.stall.set()
+        with mock.patch.object(wayland, "SEND_S", 0.2), mock.patch.object(wayland, "RETRY_S", 0.3):
+            self._flood(mouse, motion)
+            self.fake.stall.clear()
+            time.sleep(0.35)
+            mouse.send(motion)
+        self.assertTrue(mouse.is_open)
+        self.assertFalse(mouse.stalled)
+        mouse.close()
+
+    def test_the_pause_doubles_while_the_compositor_stays_stalled(self):
+        mouse = wayland.VirtualPointer()
+        with mock.patch.object(wayland, "RETRY_S", 1.0), mock.patch.object(wayland, "RETRY_MAX_S", 3.0):
+            for expected in (1.0, 2.0, 3.0, 3.0):
+                mouse._failed(wayland.WaylandError(errno.ETIMEDOUT, "stalled"))
+                self.assertEqual(mouse._backoff, expected)
+            mouse._retry_at = 0.0
+            mouse.send([(linux.EV_REL, code("REL_X"), 1)])
+        self.assertEqual(mouse._backoff, 0.0, "a send that goes through starts the pause over")
+        mouse.close()
+
+    def test_a_refused_connection_is_retried_at_once(self):
+        # A compositor that is restarting is not a stalled one.
+        mouse = wayland.VirtualPointer()
+        mouse._failed(wayland.WaylandError(errno.ECONNREFUSED, "refused"))
+        self.assertFalse(mouse.stalled)
 
     def test_missing_protocol_is_reported(self):
         GLOBALS.remove((wayland.POINTER_MANAGER, 2))
